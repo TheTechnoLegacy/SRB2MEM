@@ -26,8 +26,11 @@
 #include "../command.h"
 #include "../keys.h"
 #include "../d_netcmd.h"
+#include "../m_misc.h"
+#include "../screen.h"
 #include "../g_input.h"
 #include "sdlmain.h"
+#include "touch_icons.h"
 
 #define MAXWINMODES (27)
 
@@ -44,7 +47,8 @@ static Uint32       *pix      = NULL;      // ARGB8888 copy of the 8-bit screen
 static Uint32        palette32[256];
 static INT32         texW = 0, texH = 0;
 
-static INT32 windowedModes[MAXWINMODES][2] =
+// the last row is a "custom" slot used for a saved size that is not in the list
+static INT32 windowedModes[MAXWINMODES + 1][2] =
 {
 	{1920,1200},{1680,1050},{1600,1200},{1600,1000},{1536,1152},{1536, 960},
 	{1440, 900},{1400,1050},{1400, 875},{1360, 850},{1280, 960},{1280, 800},
@@ -52,23 +56,32 @@ static INT32 windowedModes[MAXWINMODES][2] =
 	{ 800, 500},{ 640, 480},{ 640, 400},{ 576, 432},{ 512, 384},{ 416, 312},
 	{ 400, 300},{ 320, 240},{ 320, 200},
 };
-static char vidModeName[MAXWINMODES+1][32];
+static char vidModeName[MAXWINMODES+2][32];
+static INT32 numWinModes = MAXWINMODES;
 
 // ---------------------------------------------------------------------------
 // Touch controls
 // ---------------------------------------------------------------------------
 
-enum { TC_UP, TC_DOWN, TC_LEFT, TC_RIGHT, TC_JUMP, TC_SPIN, TC_FIRE, TC_ENTER, TC_ESC, TC_CONSOLE, TC_SCREENSHOT, TC_COUNT };
+enum { TC_UP, TC_DOWN, TC_LEFT, TC_RIGHT, TC_JUMP, TC_SPIN, TC_FIRE, TC_ENTER, TC_ESC, TC_CONSOLE, TC_SCREENSHOT, TC_PAUSE, TC_COUNT };
 
 static const INT32 tcKey[TC_COUNT] =
 {
 	KEY_UPARROW, KEY_DOWNARROW, KEY_LEFTARROW, KEY_RIGHTARROW,
-	'/', '.', KEY_RCTRL, KEY_ENTER, KEY_ESCAPE, KEY_CONSOLE, KEY_F8
+	'/', '.', KEY_RCTRL, KEY_ENTER, KEY_ESCAPE, KEY_CONSOLE, KEY_F8, KEY_PAUSE
 };
 
 #define MAXFINGERS 10
-// role: 0 = pressing on-screen controls, 1 = "look" finger (started outside every control; swipes turn the camera)
-static struct { SDL_FingerID id; int active; int role; float x, y; } fingers[MAXFINGERS];
+// role: 0 = pressing on-screen controls, 1 = "look" finger (started outside every control; swipes turn the camera),
+//       2 = joystick finger (Joystick mode: origin is where the finger first touched)
+static struct { SDL_FingerID id; int active; int role; float x, y, ox, oy; } fingers[MAXFINGERS];
+
+// Console variable "touchmove": which on-screen control moves the character.
+static CV_PossibleValue_t touchmove_cons_t[] = {{0, "D-Pad"}, {1, "Joystick"}, {0, NULL}};
+static consvar_t cv_touchmove = {"touchmove", "D-Pad", CV_SAVE, touchmove_cons_t, NULL, 0, NULL, NULL, 0, 0, NULL};
+
+// icon textures for Pause / Console / Screenshot (built from touch_icons.h)
+static SDL_Texture *iconTex[3];
 static INT32 tcPosted[TC_COUNT];       // key actually sent for each control while it is held
 static boolean tcHeld[TC_COUNT];       // key state we have told the game about
 static boolean touchMode = false;     // overlay shown once a finger touched the screen
@@ -123,25 +136,27 @@ static void DrawLabel(const char *s, float cx, float cy, float px)
 	}
 }
 
-typedef struct { float cx, cy, r; int id; const char *label; } tcbutton_t;
+typedef struct { float cx, cy, r; int id; const char *label; int icon; } tcbutton_t;
 
 static void TouchLayout(int w, int h, float *u, float *dpx, float *dpy, tcbutton_t b[], int *nb)
 {
 	const float U = (float)(h < w ? h : w) / 6.0f;
+	int i;
 	*u = U;
 	*dpx = U*1.9f;
 	*dpy = (float)h - U*1.9f;
+	for (i = 0; i < 8; i++) b[i].icon = -1;
 	b[0].cx = w - U*1.1f; b[0].cy = h - U*1.7f; b[0].r = U*0.85f; b[0].id = TC_JUMP;  b[0].label = "A";
 	b[1].cx = w - U*3.0f; b[1].cy = h - U*0.95f;b[1].r = U*0.8f;  b[1].id = TC_SPIN;  b[1].label = "B";
 	b[2].cx = w - U*3.0f; b[2].cy = h - U*2.7f; b[2].r = U*0.65f; b[2].id = TC_FIRE;  b[2].label = "X";
 	b[3].cx = w - U*1.0f; b[3].cy = U*0.55f;    b[3].r = U*0.5f;  b[3].id = TC_ENTER; b[3].label = "OK";
 	b[4].cx = U*0.9f;     b[4].cy = U*0.55f;    b[4].r = U*0.5f;  b[4].id = TC_ESC;   b[4].label = "ESC";
-	b[5].cx = w - U*2.5f; b[5].cy = U*0.55f;    b[5].r = U*0.5f;  b[5].id = TC_CONSOLE; b[5].label = "CON";
-	b[6].cx = w - U*4.0f; b[6].cy = U*0.55f;    b[6].r = U*0.5f;  b[6].id = TC_SCREENSHOT; b[6].label = "SS";
-	*nb = 7;
+	b[5].cx = w - U*2.5f; b[5].cy = U*0.55f;    b[5].r = U*0.5f;  b[5].id = TC_CONSOLE; b[5].label = ""; b[5].icon = TOUCH_ICON_CONSOLE;
+	b[6].cx = w - U*4.0f; b[6].cy = U*0.55f;    b[6].r = U*0.5f;  b[6].id = TC_SCREENSHOT; b[6].label = ""; b[6].icon = TOUCH_ICON_SCREENSHOT;
+	b[7].cx = U*2.4f;     b[7].cy = U*0.55f;    b[7].r = U*0.5f;  b[7].id = TC_PAUSE; b[7].label = ""; b[7].icon = TOUCH_ICON_PAUSE;
+	*nb = 8;
 }
 
-// d-pad left/right press A/D (strafe) while playing, but the arrow keys in menus and the console
 static INT32 TouchKeyFor(int id)
 {
 	const boolean uiActive = menuactive || con_destlines > 0;
@@ -150,26 +165,37 @@ static INT32 TouchKeyFor(int id)
 	return tcKey[id];
 }
 
-// is the point (in pixels) on the d-pad or on one of the buttons?
-static boolean TouchPointInControl(float fx, float fy, int w, int h)
+// What should a new finger at (fx, fy) pixels do?  0 = press a control, 1 = look (swipe), 2 = joystick
+static boolean StickFingerActive(void)
+{
+	int i;
+	for (i = 0; i < MAXFINGERS; i++)
+		if (fingers[i].active && fingers[i].role == 2) return true;
+	return false;
+}
+
+static int TouchRoleFor(float fx, float fy, int w, int h)
 {
 	float u, dpx, dpy;
 	tcbutton_t b[8];
 	int k, nb;
-	float dx, dy;
 
 	TouchLayout(w, h, &u, &dpx, &dpy, b, &nb);
-	dx = fx - dpx;
-	dy = fy - dpy;
-	if (dx*dx + dy*dy < (u*2.2f)*(u*2.2f))
-		return true;
 	for (k = 0; k < nb; k++)
 	{
 		const float bx = fx - b[k].cx, by = fy - b[k].cy, r = b[k].r * 1.25f;
 		if (bx*bx + by*by < r*r)
-			return true;
+			return 0;
 	}
-	return false;
+	if (cv_touchmove.value == 0)
+	{
+		const float dx = fx - dpx, dy = fy - dpy;
+		if (dx*dx + dy*dy < (u*2.2f)*(u*2.2f))
+			return 0;
+	}
+	else if (fx < w * 0.42f && fy > u * 1.4f && !StickFingerActive())
+		return 2; // left side of the screen: a floating joystick starts where the finger lands
+	return 1;
 }
 
 static void TouchUpdate(void)
@@ -188,11 +214,28 @@ static void TouchUpdate(void)
 	for (i = 0; i < MAXFINGERS; i++)
 	{
 		float fx, fy;
-		if (!fingers[i].active || fingers[i].role != 0) continue; // look fingers never press buttons
+		if (!fingers[i].active || fingers[i].role == 1) continue; // look fingers never press buttons
 		fx = fingers[i].x * w;
 		fy = fingers[i].y * h;
 
+		if (fingers[i].role == 2)
+		{
+			// joystick: 8-way from the angle of the knob relative to where the finger first landed
+			const float dx = fx - fingers[i].ox * w, dy = fy - fingers[i].oy * h;
+			const float dist = sqrtf(dx*dx + dy*dy);
+			if (dist > u*0.3f)
+			{
+				const float nx = dx / dist, ny = dy / dist;
+				if (nx < -0.4f) want[TC_LEFT]  = true;
+				if (nx >  0.4f) want[TC_RIGHT] = true;
+				if (ny < -0.4f) want[TC_UP]    = true;
+				if (ny >  0.4f) want[TC_DOWN]  = true;
+			}
+			continue;
+		}
+
 		// d-pad
+		if (cv_touchmove.value == 0)
 		{
 			const float dx = fx - dpx, dy = fy - dpy;
 			if (dx*dx + dy*dy < (u*2.2f)*(u*2.2f))
@@ -320,7 +363,9 @@ static void TouchFinger(const SDL_TouchFingerEvent *tf, int type)
 	{
 		int w = 640, h = 400;
 		if (renderer) SDL_GetRendererOutputSize(renderer, &w, &h);
-		fingers[slot].role = TouchPointInControl(tf->x * w, tf->y * h, w, h) ? 0 : 1;
+		fingers[slot].role = TouchRoleFor(tf->x * w, tf->y * h, w, h);
+		fingers[slot].ox = tf->x;
+		fingers[slot].oy = tf->y;
 	}
 	else if (type == SDL_FINGERMOTION && fingers[slot].role == 1)
 	{
@@ -335,6 +380,30 @@ static void TouchFinger(const SDL_TouchFingerEvent *tf, int type)
 	TouchUpdate();
 }
 
+static void DrawCircleOutline(float cx, float cy, float r)
+{
+	int i;
+	float px = cx + r, py = cy;
+	for (i = 1; i <= 40; i++)
+	{
+		const float a = (float)i * 6.2831853f / 40.0f;
+		const float x = cx + cosf(a) * r, y = cy + sinf(a) * r;
+		SDL_RenderDrawLine(renderer, (int)px, (int)py, (int)x, (int)y);
+		px = x;
+		py = y;
+	}
+}
+
+static void DrawFilledCircle(float cx, float cy, float r)
+{
+	int y;
+	for (y = (int)-r; y <= (int)r; y++)
+	{
+		const float half = sqrtf(r*r - (float)(y*y));
+		SDL_RenderDrawLine(renderer, (int)(cx - half), (int)(cy + y), (int)(cx + half), (int)(cy + y));
+	}
+}
+
 static void TouchDraw(int w, int h)
 {
 	float u, dpx, dpy;
@@ -346,17 +415,50 @@ static void TouchDraw(int w, int h)
 	TouchLayout(w, h, &u, &dpx, &dpy, b, &nb);
 	SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
 
-	// d-pad: a plus shape
-	for (i = 0; i < 4; i++)
+	if (cv_touchmove.value == 0)
 	{
-		const boolean on = tcHeld[i];
-		const int dxs[4] = {0, 0, -1, 1}, dys[4] = {-1, 1, 0, 0};
-		SDL_SetRenderDrawColor(renderer, 255, 255, 255, on ? 150 : 60);
-		rc.w = rc.h = (int)(u*0.9f);
-		rc.x = (int)(dpx + dxs[i]*u*0.95f - rc.w/2);
-		rc.y = (int)(dpy + dys[i]*u*0.95f - rc.h/2);
-		SDL_RenderFillRect(renderer, &rc);
+		// d-pad: a plus shape
+		for (i = 0; i < 4; i++)
+		{
+			const boolean on = tcHeld[i];
+			const int dxs[4] = {0, 0, -1, 1}, dys[4] = {-1, 1, 0, 0};
+			SDL_SetRenderDrawColor(renderer, 255, 255, 255, on ? 150 : 60);
+			rc.w = rc.h = (int)(u*0.9f);
+			rc.x = (int)(dpx + dxs[i]*u*0.95f - rc.w/2);
+			rc.y = (int)(dpy + dys[i]*u*0.95f - rc.h/2);
+			SDL_RenderFillRect(renderer, &rc);
+		}
 	}
+	else
+	{
+		// joystick: a ring with a knob. Floating: the ring appears where the finger landed.
+		float bx = dpx, by = dpy, kx = dpx, ky = dpy;
+		const float R = u * 1.25f;
+		boolean live = false;
+		for (i = 0; i < MAXFINGERS; i++)
+		{
+			if (fingers[i].active && fingers[i].role == 2)
+			{
+				float dx, dy, dist;
+				bx = fingers[i].ox * w;
+				by = fingers[i].oy * h;
+				dx = fingers[i].x * w - bx;
+				dy = fingers[i].y * h - by;
+				dist = sqrtf(dx*dx + dy*dy);
+				if (dist > R) { dx *= R / dist; dy *= R / dist; }
+				kx = bx + dx;
+				ky = by + dy;
+				live = true;
+				break;
+			}
+		}
+		SDL_SetRenderDrawColor(renderer, 255, 255, 255, live ? 150 : 70);
+		DrawCircleOutline(bx, by, R);
+		DrawCircleOutline(bx, by, R - 1.0f);
+		SDL_SetRenderDrawColor(renderer, 255, 255, 255, live ? 150 : 60);
+		DrawFilledCircle(kx, ky, u * 0.55f);
+	}
+
 	for (k = 0; k < nb; k++)
 	{
 		const boolean on = tcHeld[b[k].id];
@@ -365,8 +467,20 @@ static void TouchDraw(int w, int h)
 		rc.x = (int)(b[k].cx - b[k].r);
 		rc.y = (int)(b[k].cy - b[k].r);
 		SDL_RenderFillRect(renderer, &rc);
-		SDL_SetRenderDrawColor(renderer, 0, 0, 0, 200);
-		DrawLabel(b[k].label, b[k].cx, b[k].cy, u*0.05f);
+		if (b[k].icon >= 0 && iconTex[b[k].icon])
+		{
+			// the supplied icon, centred on the button (about 70% of its size)
+			SDL_Rect dst;
+			dst.w = dst.h = (int)(b[k].r * 1.4f);
+			dst.x = (int)(b[k].cx - dst.w / 2);
+			dst.y = (int)(b[k].cy - dst.h / 2);
+			SDL_RenderCopy(renderer, iconTex[b[k].icon], NULL, &dst);
+		}
+		else if (b[k].label[0])
+		{
+			SDL_SetRenderDrawColor(renderer, 0, 0, 0, 200);
+			DrawLabel(b[k].label, b[k].cx, b[k].cy, u*0.05f);
+		}
 	}
 	SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
 }
@@ -432,6 +546,25 @@ static void UpdateSoftKeyboard(void)
 	else      SDL_StopTextInput();
 }
 
+// The engine only writes its config file when it quits normally, which Android usually does not allow.
+// So write it when a menu or the console is closed, after a video mode change, and when the app
+// goes to the background.
+static volatile boolean configSavePending = false;
+static boolean uiWasOpen = false;
+
+static void AutoSaveConfig(void)
+{
+	const boolean uiOpen = menuactive || con_destlines > 0;
+	if (uiWasOpen && !uiOpen)
+		configSavePending = true;
+	uiWasOpen = uiOpen;
+	if (configSavePending)
+	{
+		configSavePending = false;
+		M_SaveConfig(NULL);
+	}
+}
+
 static INT32 SDLatekey(SDL_Keycode sym)
 {
 	switch (sym)
@@ -491,6 +624,44 @@ static void FreeTexture(void)
 	pix = NULL;
 }
 
+static void FreeIconTextures(void)
+{
+	int i;
+	for (i = 0; i < 3; i++)
+	{
+		if (iconTex[i]) SDL_DestroyTexture(iconTex[i]);
+		iconTex[i] = NULL;
+	}
+}
+
+// build the three button icons (black glyphs, alpha from the embedded masks)
+static void MakeIconTextures(void)
+{
+	int i, x, y;
+	FreeIconTextures();
+	if (!renderer) return;
+	for (i = 0; i < 3; i++)
+	{
+		SDL_Surface *surf = SDL_CreateRGBSurfaceWithFormat(0, TOUCH_ICON_SIZE, TOUCH_ICON_SIZE, 32, SDL_PIXELFORMAT_RGBA32);
+		if (!surf) continue;
+		for (y = 0; y < TOUCH_ICON_SIZE; y++)
+		{
+			Uint8 *row = (Uint8 *)surf->pixels + y * surf->pitch;
+			for (x = 0; x < TOUCH_ICON_SIZE; x++)
+			{
+				const Uint8 a = touch_icon_mask[i][y * TOUCH_ICON_SIZE + x];
+				row[x*4 + 0] = 0;                       // R
+				row[x*4 + 1] = 0;                       // G
+				row[x*4 + 2] = 0;                       // B
+				row[x*4 + 3] = (Uint8)((a * 215) / 255); // A
+			}
+		}
+		iconTex[i] = SDL_CreateTextureFromSurface(renderer, surf);
+		if (iconTex[i]) SDL_SetTextureBlendMode(iconTex[i], SDL_BLENDMODE_BLEND);
+		SDL_FreeSurface(surf);
+	}
+}
+
 static boolean MakeTexture(INT32 w, INT32 h)
 {
 	FreeTexture();
@@ -519,6 +690,7 @@ void I_GetEvent(void)
 		return;
 
 	UpdateSoftKeyboard();
+	AutoSaveConfig();
 
 	while (SDL_PollEvent(&e))
 	{
@@ -565,6 +737,7 @@ void I_GetEvent(void)
 			case SDL_RENDER_TARGETS_RESET:
 			case SDL_RENDER_DEVICE_RESET:
 				if (texW > 0 && texH > 0) { INT32 w = texW, h = texH; MakeTexture(w, h); }
+				MakeIconTextures();
 				break;
 
 			case SDL_QUIT:
@@ -607,6 +780,8 @@ extern void Android_SetPaused(int paused);
 static int SDLCALL AppStateWatch(void *userdata, SDL_Event *e)
 {
 	(void)userdata;
+	if (e->type == SDL_APP_WILLENTERBACKGROUND || e->type == SDL_APP_TERMINATING || e->type == SDL_APP_LOWMEMORY)
+		configSavePending = true;   // picked up by the game thread
 	if (e->type == SDL_APP_WILLENTERBACKGROUND)
 		Android_SetPaused(1);
 	else if (e->type == SDL_APP_DIDENTERFOREGROUND)
@@ -620,6 +795,7 @@ void I_FinishUpdate(void)
 #ifdef __ANDROID__
 	Android_Heartbeat();
 #endif
+	AutoSaveConfig();
 	int ow = 0, oh = 0;
 	SDL_Rect dst;
 	INT32 x, y;
@@ -684,12 +860,12 @@ void I_SetPalette(RGBA_t *palette)
 
 INT32 VID_NumModes(void)
 {
-	return MAXWINMODES;
+	return numWinModes;
 }
 
 const char *VID_GetModeName(INT32 modeNum)
 {
-	if (modeNum < 0 || modeNum >= MAXWINMODES)
+	if (modeNum < 0 || modeNum >= numWinModes)
 		return NULL;
 	sprintf(&vidModeName[modeNum][0], "%dx%d", windowedModes[modeNum][0], windowedModes[modeNum][1]);
 	return &vidModeName[modeNum][0];
@@ -698,16 +874,27 @@ const char *VID_GetModeName(INT32 modeNum)
 INT32 VID_GetModeForSize(INT32 w, INT32 h)
 {
 	INT32 i, match = -1;
-	for (i = 0; i < MAXWINMODES; i++)
+	for (i = 0; i < numWinModes; i++)
 		if (windowedModes[i][0] == w && windowedModes[i][1] == h) { match = i; break; }
-	if (match == -1)
+	if (match != -1)
+		return match;
+
+	// A saved size that is not in the list (e.g. typed into the console, or from another device):
+	// keep it as a custom mode so the chosen resolution survives a restart instead of silently
+	// falling back to the smallest one.
+	if (w >= BASEVIDWIDTH && h >= BASEVIDHEIGHT && w >= h && w <= MAXVIDWIDTH && h <= MAXVIDHEIGHT)
 	{
-		w -= w % BASEVIDWIDTH;
-		h -= h % BASEVIDHEIGHT;
-		for (i = 0; i < MAXWINMODES; i++)
-			if (windowedModes[i][0] == w && windowedModes[i][1] == h) { match = i; break; }
-		if (match == -1) match = MAXWINMODES - 1;
+		windowedModes[MAXWINMODES][0] = w;
+		windowedModes[MAXWINMODES][1] = h;
+		numWinModes = MAXWINMODES + 1;
+		return MAXWINMODES;
 	}
+
+	w -= w % BASEVIDWIDTH;
+	h -= h % BASEVIDHEIGHT;
+	for (i = 0; i < numWinModes; i++)
+		if (windowedModes[i][0] == w && windowedModes[i][1] == h) { match = i; break; }
+	if (match == -1) match = MAXWINMODES - 1;
 	return match;
 }
 
@@ -736,6 +923,11 @@ INT32 VID_SetMode(INT32 modeNum)
 		I_Error("Not enough memory for video buffer\n");
 	memset(vid.buffer, 0x00, vid.rowbytes * vid.height * NUMSCREENS);
 
+	// Make the active mode the saved default right away. (The video menu only does this when "D" is
+	// pressed, which a phone does not have.)
+	SCR_SetDefaultMode();
+	configSavePending = true;
+
 	I_StartupMouse();
 	return true;
 }
@@ -754,6 +946,7 @@ void I_StartupGraphics(void)
 
 	CV_RegisterVar(&cv_vidwait);
 	CV_RegisterVar(&cv_touchsens);
+	CV_RegisterVar(&cv_touchmove);
 
 	keyboard_started = true;
 
@@ -791,6 +984,7 @@ void I_StartupGraphics(void)
 		return;
 	}
 	SDL_ShowCursor(SDL_DISABLE);
+	MakeIconTextures();
 #ifdef __ANDROID__
 	SDL_AddEventWatch(AppStateWatch, NULL);
 #endif
@@ -826,6 +1020,7 @@ void I_ShutdownGraphics(void)
 	if (vid.buffer) free(vid.buffer);
 	vid.buffer = NULL;
 	FreeTexture();
+	FreeIconTextures();
 	if (renderer) SDL_DestroyRenderer(renderer);
 	renderer = NULL;
 	if (window) SDL_DestroyWindow(window);
